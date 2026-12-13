@@ -52,7 +52,7 @@ def readImageDirectory(basedir, classDict, imageSize=None, quiet=True, testRatio
 
 # Grab all the data from that directory
 #  From: https://www.kaggle.com/navoneel/brain-mri-images-for-brain-tumor-detection
-trainX, testX, trainY, testY = readImageDirectory("Chakrabarty", {"yes":1, "no":0}, (224,224), False )
+trainX, testX, trainY, testY = readImageDirectory("/data/csci460/BTD", {"yes":1, "no":0}, (224,224), False )  # CHANGED: was "Chakrabarty", the assignment data is in /data/csci460/BTD
 
 # Let's setup the Y labels to be compatible with a "hot-ones" representation
 trainY = tf.keras.utils.to_categorical(trainY)
@@ -121,3 +121,115 @@ trainingHistory = model.fit(trainX, trainY, epochs=10)
 # Show the testing accuracy over the un-thresholded model:
 model.evaluate(testX, testY)
 
+# ---------------------------------------------------------------------------
+# END OF SAMPLE CODE (only the data path above was changed)
+# ---------------------------------------------------------------------------
+
+
+
+
+### ADDED: everything below is new.  It finishes the assignment: a TR / VL / TT
+### split, a deeper model tuned with VL, and per-class (yes / no) results.
+
+### 5) Split into TR (training), VL (validation) and TT (holdout test)
+
+# The sample only splits into two sets, but the assignment wants three.  Put the
+# two sample sets back together (the Y vectors go back from hot-ones to 0/1) and
+# re-split them 70% TR, 15% VL, 15% TT.  The splits are stratified so every set
+# keeps the same yes/no balance.  TT is only used once, at the very end.
+allX = tf.concat([trainX, testX], axis=0)
+allY = np.argmax(np.concatenate([trainY, testY], axis=0), axis=1)
+del trainX, testX, trainY, testY
+
+SEED = 42
+allIdx = np.arange(len(allY))
+restIdx, ttIdx = sklearnmodels.train_test_split(allIdx, test_size=0.15, stratify=allY, random_state=SEED)
+trIdx,   vlIdx = sklearnmodels.train_test_split(restIdx, test_size=0.15/0.85, stratify=allY[restIdx], random_state=SEED)
+
+TR_X = tf.gather(allX, trIdx)
+VL_X = tf.gather(allX, vlIdx)
+TT_X = tf.gather(allX, ttIdx)
+del allX
+
+TR_Y = tf.keras.utils.to_categorical(allY[trIdx], num_classes=2)
+VL_Y = tf.keras.utils.to_categorical(allY[vlIdx], num_classes=2)
+TT_Y = tf.keras.utils.to_categorical(allY[ttIdx], num_classes=2)
+
+print("TR:", TR_X.shape, TR_Y.shape)
+print("VL:", VL_X.shape, VL_Y.shape)
+print("TT:", TT_X.shape, TT_Y.shape)
+
+
+### 6) Build and train a deeper CNN, using VL to watch for overfitting
+
+# This is the sample model with more layers added so it can learn more complex
+# shapes: three convolution + pooling blocks, then dropout before the dense layers.
+# Things to tune with VL: number of filters, number of blocks, dropout rate,
+# learning rate, and how many epochs.
+model2 = tf.keras.models.Sequential()
+
+model2.add( tf.keras.layers.Conv2D(50, (4, 4), activation="relu", input_shape=(224, 224, 3)) )
+model2.add( tf.keras.layers.MaxPooling2D((2, 2)) )
+
+model2.add( tf.keras.layers.Conv2D(64, (3, 3), activation="relu") )
+model2.add( tf.keras.layers.MaxPooling2D((2, 2)) )
+
+model2.add( tf.keras.layers.Conv2D(128, (3, 3), activation="relu") )
+model2.add( tf.keras.layers.MaxPooling2D((2, 2)) )
+
+model2.add( tf.keras.layers.Flatten() )
+model2.add( tf.keras.layers.Dropout(0.5) )
+model2.add( tf.keras.layers.Dense(64, activation="relu") )
+model2.add( tf.keras.layers.Dense(2, activation="softmax") )
+
+print(model2.summary())
+
+# Adam learns a lot faster than plain SGD on this kind of problem
+model2.compile( optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
+                loss=tf.keras.losses.CategoricalCrossentropy(),
+                metrics=['accuracy'])
+
+# Stop once the validation loss quits improving, and keep the best weights seen
+earlyStop = tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
+
+trainingHistory2 = model2.fit(TR_X, TR_Y, epochs=30, batch_size=32,
+                              validation_data=(VL_X, VL_Y), callbacks=[earlyStop])
+
+
+### 7) Evaluate each class separately
+
+def getPredictions(theModel, X, Y):
+  """
+  Return the predicted classes and the actual classes (both as 0/1 vectors)
+  for a set of images X with hot-ones labels Y.
+  """
+  pred   = np.argmax(theModel.predict(X, batch_size=32, verbose=0), axis=1)
+  actual = np.argmax(Y, axis=1)
+  return pred, actual
+
+
+def reportByClass(name, pred, actual):
+  """
+  Print the overall accuracy and the accuracy on the "yes" images and the
+  "no" images separately, to look for bias toward one class.
+  """
+  print("\n=== " + name + " (" + str(len(actual)) + " images) ===")
+  print("Overall accuracy :", np.mean(pred == actual))
+  print("'yes' accuracy   :", np.mean(pred[actual == 1] == 1), "(" + str(int(np.sum(actual == 1))) + " images)")
+  print("'no'  accuracy   :", np.mean(pred[actual == 0] == 0), "(" + str(int(np.sum(actual == 0))) + " images)")
+
+  tp = int(np.sum((pred == 1) & (actual == 1)))
+  tn = int(np.sum((pred == 0) & (actual == 0)))
+  fp = int(np.sum((pred == 1) & (actual == 0)))
+  fn = int(np.sum((pred == 0) & (actual == 1)))
+  print("TP =", tp, " TN =", tn, " FP =", fp, " FN =", fn)
+
+
+# Model fitness: TR and VL together
+predTR, actTR = getPredictions(model2, TR_X, TR_Y)
+predVL, actVL = getPredictions(model2, VL_X, VL_Y)
+reportByClass("TR + VL (fitness)", np.concatenate([predTR, predVL]), np.concatenate([actTR, actVL]))
+
+# Performance on unseen images: TT only
+predTT, actTT = getPredictions(model2, TT_X, TT_Y)
+reportByClass("TT (unseen holdout)", predTT, actTT)
