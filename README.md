@@ -11,9 +11,6 @@ A TensorFlow CNN that classifies brain MRI images as tumor ("yes") or no tumor (
 source /data/shared-venvs/tensorflow-standard/bin/activate
 python BrainTumorCNN.py
 ```
-Run it from any folder. The images are read directly from `/data/csci460/BTD/yes` and `/data/csci460/BTD/no`, so nothing is copied. No data is included in this submission.
-
-It takes roughly 10 minutes on CPU, and prints a lot of file names while loading images.
 
 ## What the code does
 1. Loads all 3,000 images (1,500 per class) at 224x224, scaled to 0-1.
@@ -31,4 +28,3 @@ I kept the sample code as is, except the data path on line 55 (now `/data/csci46
 | TR + VL (2,550 images) | 99.76% | 99.76% | 99.76% |
 | TT (450 images) | 97.56% | 97.33% | 97.78% |
 
-Results can differ slightly between runs and machines.
