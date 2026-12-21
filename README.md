@@ -19,9 +19,6 @@ python BrainTumorCNN.py
 4. Trains a deeper CNN (3 conv + pooling blocks, dropout, Adam) on TR, using VL for early stopping.
 5. Prints overall, "yes", and "no" accuracy plus TP/TN/FP/FN for TR+VL (fitness) and for TT (unseen).
 
-## Changes to the sample code
-I kept the sample code as is, except the data path on line 55 (now `/data/csci460/BTD`). Everything after the sample code (sections 5 to 7) is new.
-
 ## Results (my run)
 | Set | Overall | yes | no |
 |---|---|---|---|
