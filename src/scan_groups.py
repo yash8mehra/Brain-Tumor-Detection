@@ -1,7 +1,10 @@
 """
-Finds images that are copies of the same scan, and splits the data so that all
-the copies of a scan stay in the same set.  Used by BrainTumorCNN.py and
-check_duplicates.py, so they always use the exact same split.
+Finds images that look like copies of the same scan, and splits the data so that
+all the lookalikes stay in the same set.  The other scripts all use this one.
+
+A "similarity group" is an estimate of one scan, not a guarantee.  Matches get
+chained together (A-B, B-C), so a few big groups hold more than one real scan.
+That is the safe direction for a split: it can't leak, it just undercounts scans.
 """
 import os
 
@@ -10,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 SEED = 42
+FOLDS = 5
 SMALL_SIZE = 48      # images are shrunk to this size before comparing
 THRESHOLD = 0.95     # similarity needed to call two images copies (1.0 = same picture)
 
@@ -97,37 +101,52 @@ def makeGroups(similarity, threshold=THRESHOLD):
   return groups
 
 
-def splitByGroup(labels, groups):
+def makeFolds(labels, groups, seed, foldCount=FOLDS):
   """
-  Split into about 70% TR, 15% VL, 15% TT without ever breaking up a group.
-  Each class is split on its own so every set keeps the same yes/no balance.
+  Give every image a fold number (0 to foldCount-1) without breaking up a group.
+  Each class is dealt out on its own, biggest groups first, one per fold at a
+  time.  That way every fold gets about the same number of images AND groups,
+  and the giant groups don't all land in the same place.
   """
-  rng = np.random.default_rng(SEED)
+  rng = np.random.default_rng(seed)
+  sizes = np.bincount(groups)
+  folds = np.full(len(labels), -1)
 
   # A group belongs to whichever class most of its images are
-  groupClass = {}
-  for group in np.unique(groups):
-    groupClass[group] = int(np.mean(labels[groups == group]) >= 0.5)
+  groupClass = {group: int(np.mean(labels[groups == group]) >= 0.5) for group in np.unique(groups)}
 
-  setNames = np.empty(len(labels), dtype=object)
   for label in [1, 0]:
-    classGroups = [group for group in groupClass if groupClass[group] == label]
-    rng.shuffle(classGroups)
+    classGroups = rng.permutation([group for group in groupClass if groupClass[group] == label])
+    classGroups = classGroups[np.argsort(-sizes[classGroups], kind="stable")]
 
-    classSize = sum(int(np.sum(groups == group)) for group in classGroups)
-    room = {"TT": round(0.15 * classSize), "VL": round(0.15 * classSize)}
+    total = np.zeros(foldCount)
+    for start in range(0, len(classGroups), foldCount):
+      batch = classGroups[start:start + foldCount]
+      # The biggest group in the batch goes to the fold with the fewest images so far
+      order = np.lexsort((rng.random(foldCount), total))
+      for group, fold in zip(batch, order):
+        folds[groups == group] = fold
+        total[fold] += sizes[group]
+  return folds
 
-    # Put each group in TT if it fits, then VL, and everything else goes to TR
-    for group in classGroups:
-      size = int(np.sum(groups == group))
-      if size <= room["TT"]:
-        name = "TT"
-      elif size <= room["VL"]:
-        name = "VL"
-      else:
-        name = "TR"
-      if name != "TR":
-        room[name] -= size
-      setNames[groups == group] = name
 
-  return np.where(setNames == "TR")[0], np.where(setNames == "VL")[0], np.where(setNames == "TT")[0]
+def makeRandomFolds(labels, seed, foldCount=FOLDS):
+  """
+  The leaky way: deal out single images and ignore the groups.  Only used to
+  measure how much the leak inflates the accuracy.
+  """
+  rng = np.random.default_rng(seed)
+  folds = np.full(len(labels), -1)
+  for label in [1, 0]:
+    members = rng.permutation(np.where(labels == label)[0])
+    folds[members] = np.arange(len(members)) % foldCount
+  return folds
+
+
+def splitFromFolds(folds, testFold, foldCount=FOLDS):
+  """
+  One fold is TT, the next one is VL, and the rest are TR (60/20/20).
+  """
+  validFold = (testFold + 1) % foldCount
+  trIdx = np.where((folds != testFold) & (folds != validFold))[0]
+  return trIdx, np.where(folds == validFold)[0], np.where(folds == testFold)[0]

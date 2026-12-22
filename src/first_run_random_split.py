@@ -86,7 +86,7 @@ testY  = tf.keras.utils.to_categorical(testY)
 model = tf.keras.models.Sequential()
 
 # Add a convolutional layer that takes in tensors 224x224x3, and reads
-# it using 50 filters of size 3x3.  Make the activation function
+# it using 50 filters of size 4x4.  Make the activation function
 # a rectified linear unit.
 model.add( tf.keras.layers.Conv2D(50,\
                                   (4, 4),\
@@ -115,7 +115,7 @@ print(model.summary())
 ### 3) Train the Model
 
 # Setup categorical crossentropy.  I can do this rather than the
-# sparse from-logits because I've reshaped the Y vectors to be hot-ones.
+# sparse version because I've reshaped the Y vectors to be hot-ones.
 lossFunction = tf.keras.losses.CategoricalCrossentropy()
 
 # Set the optimizer as a stochastic gradient descent method with
@@ -124,7 +124,7 @@ opt = tf.keras.optimizers.SGD(learning_rate=0.01)
 
 # Set the model for training
 #  * Use stochastic gradient descent for optimization
-#  * Compute loss using sparse categorical cross entropy
+#  * Compute loss using categorical cross entropy
 #  * Report the performance during learning using accuracy
 model.compile( optimizer=opt, loss=lossFunction, metrics=['accuracy'])
 

@@ -1,102 +1,107 @@
 """
-Checks how many TT images have a copy in TR or VL, for a normal random split and
-for the grouped split that BrainTumorCNN.py uses.  If a TT image has a copy in
-TR or VL, the model has basically already seen it, so the TT accuracy could look
-better than it really is.
+Checks the similarity groups and both ways of splitting.  This doesn't train
+anything.  It saves group_check.md, duplicate_groups.csv, duplicate_groups.png,
+and group_details.png in the results folder.
 
-This doesn't train anything.  It saves duplicate_groups.csv and duplicate_groups.png
-in the results folder.
+  python src/check_duplicates.py --groups 236 263    draw every image in these groups
 """
+import argparse
 import csv
 import os
 
 import numpy as np
-import sklearn.model_selection as sklearnmodels
 from PIL import Image, ImageDraw
 
-from scan_groups import RESULTS_DIR, SEED, THRESHOLD, compareImages, findImages, makeGroups, splitByGroup
+from scan_groups import (FOLDS, RESULTS_DIR, SEED, THRESHOLD, compareImages, findImages, makeFolds,
+                         makeGroups, makeRandomFolds, splitFromFolds)
 
 GROUPS_TO_DRAW = 12   # rows in the picture
 IMAGES_PER_ROW = 10
 
 
-def countOverlap(similarity, trIdx, vlIdx, ttIdx):
+def copiesInTraining(similarity, folds, threshold):
+  """The share of TT images with a match in TR or VL, averaged over the folds."""
+  shares = []
+  for fold in range(FOLDS):
+    trIdx, vlIdx, ttIdx = splitFromFolds(folds, fold)
+    best = similarity[ttIdx][:, np.concatenate([trIdx, vlIdx])].max(axis=1)
+    shares.append(np.mean(best >= threshold))
+  return np.mean(shares)
+
+
+def drawRows(rows, paths, fileName):
   """
-  Print how many TT images have a copy in TR or VL at a few thresholds.
+  Draw a picture from a list of (title, image numbers) rows.
   """
-  seenIdx = np.concatenate([trIdx, vlIdx])
-  bestMatch = similarity[ttIdx][:, seenIdx].max(axis=1)
-  for threshold in [0.90, 0.95, 0.98, 0.99, 0.999]:
-    count = int(np.sum(bestMatch >= threshold))
-    print("  ", threshold, ":", count, "of", len(ttIdx), "(" + str(round(100 * count / len(ttIdx), 1)) + "%)")
+  sheet = Image.new("RGB", (IMAGES_PER_ROW * 125, len(rows) * 145), "white")
+  draw = ImageDraw.Draw(sheet)
+  for row, (title, members) in enumerate(rows):
+    draw.text((5, row * 145 + 2), title, fill="black")
+    for column, member in enumerate(members):
+      image = Image.open(paths[member]).convert("RGB").resize((120, 120))
+      sheet.paste(image, (column * 125 + 2, row * 145 + 18))
+  sheet.save(os.path.join(RESULTS_DIR, fileName))
 
 
-dataDir, paths, labels = findImages()
-similarity = compareImages(paths)
-print("Images checked:", len(paths))
+def main():
+  parser = argparse.ArgumentParser(description="Check the similarity groups and the splits")
+  parser.add_argument("--groups", nargs="+", type=int, default=[236, 263], help="groups to draw in full")
+  args = parser.parse_args()
+
+  dataDir, paths, labels = findImages()
+  similarity = compareImages(paths)
+  groups = makeGroups(similarity)
+  sizes = np.bincount(groups)
+  mixed = sum(len(np.unique(labels[groups == group])) > 1 for group in range(len(sizes)))
+  folds = makeFolds(labels, groups, SEED)
+  randomFolds = makeRandomFolds(labels, SEED)
+
+  # If the biggest group suddenly gets huge, that threshold is too loose
+  lines = ["# Group check", "", "Written by `python src/check_duplicates.py`.", "",
+           "Using a threshold of " + str(THRESHOLD) + ": " + str(len(sizes)) + " groups, " + str(mixed) + " with both yes and no images.", "",
+           "## Groups at each threshold", "", "| Threshold | Groups | Biggest group |", "|---|---|---|"]
+  for threshold in [0.90, 0.93, 0.95, 0.97, 0.98, 0.99]:
+    counts = np.bincount(makeGroups(similarity, threshold))
+    lines.append("| " + str(threshold) + " | " + str(len(counts)) + " | " + str(counts.max()) + " |")
+
+  lines += ["", "## Test images with a match in TR or VL", "", "| Similarity | Random split | Grouped split |", "|---|---|---|"]
+  for threshold in [0.90, 0.95, 0.98, 0.99]:
+    lines.append("| " + str(threshold) + " | {:.1%} | {:.1%} |".format(
+      copiesInTraining(similarity, randomFolds, threshold), copiesInTraining(similarity, folds, threshold)))
+
+  lines += ["", "## Folds (seed " + str(SEED) + ")", "", "| Fold | Yes images | Yes groups | No images | No groups |", "|---|---|---|---|---|"]
+  for fold in range(FOLDS):
+    yes, no = (folds == fold) & (labels == 1), (folds == fold) & (labels == 0)
+    lines.append("| " + " | ".join(str(n) for n in [fold, yes.sum(), len(np.unique(groups[yes])), no.sum(), len(np.unique(groups[no]))]) + " |")
+
+  with open(os.path.join(RESULTS_DIR, "group_check.md"), "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+  print("\n".join(lines))
+
+  with open(os.path.join(RESULTS_DIR, "duplicate_groups.csv"), "w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerow(["group", "fold", "image"])
+    for i in np.argsort(groups, kind="stable"):
+      writer.writerow([groups[i], folds[i], os.path.relpath(paths[i], dataDir).replace(os.sep, "/")])
+
+  # One row per group, biggest groups first, with images spread across the group
+  rows = []
+  for group in np.argsort(-sizes, kind="stable")[:GROUPS_TO_DRAW]:
+    members = np.where(groups == group)[0]
+    chosen = np.linspace(0, len(members) - 1, min(IMAGES_PER_ROW, len(members))).astype(int)
+    rows.append(("group " + str(group) + ": " + str(len(members)) + " images", members[chosen]))
+  drawRows(rows, paths, "duplicate_groups.png")
+
+  # Every image in the groups we want a closer look at
+  rows = []
+  for group in args.groups:
+    members = np.where(groups == group)[0]
+    for start in range(0, len(members), IMAGES_PER_ROW):
+      rows.append(("group " + str(group), members[start:start + IMAGES_PER_ROW]))
+  if rows:
+    drawRows(rows, paths, "group_details.png")
+  print("\nSaved everything in", RESULTS_DIR)
 
 
-### 1) How the groups look at different thresholds
-
-# If the biggest group suddenly gets huge, that threshold is too loose and is
-# joining scans that are really different
-print("\nGroups at each threshold:")
-for threshold in [0.90, 0.93, 0.95, 0.97, 0.98, 0.99]:
-  sizes = np.bincount(makeGroups(similarity, threshold))
-  print("  ", threshold, ":", len(sizes), "groups, biggest has", sizes.max(), "images")
-
-groups = makeGroups(similarity)
-sizes = np.bincount(groups)
-mixed = 0
-for group in range(len(sizes)):
-  if len(np.unique(labels[groups == group])) > 1:
-    mixed += 1
-print("Using", THRESHOLD, "->", len(sizes), "groups,", mixed, "with both yes and no images")
-
-
-### 2) Before: a normal random split
-
-allIdx = np.arange(len(labels))
-restIdx, ttIdx = sklearnmodels.train_test_split(allIdx, test_size=0.15, stratify=labels, random_state=SEED)
-trIdx,   vlIdx = sklearnmodels.train_test_split(restIdx, test_size=0.15/0.85, stratify=labels[restIdx], random_state=SEED)
-print("\nRANDOM split, TT images with a copy in TR or VL:")
-countOverlap(similarity, trIdx, vlIdx, ttIdx)
-
-
-### 3) After: the grouped split
-
-trIdx, vlIdx, ttIdx = splitByGroup(labels, groups)
-print("\nGROUPED split:")
-for name, idx in [("TR", trIdx), ("VL", vlIdx), ("TT", ttIdx)]:
-  print("  ", name, ":", len(idx), "images,", len(np.unique(groups[idx])), "different scans,",
-        int(np.sum(labels[idx] == 1)), "yes /", int(np.sum(labels[idx] == 0)), "no")
-print("GROUPED split, TT images with a copy in TR or VL:")
-countOverlap(similarity, trIdx, vlIdx, ttIdx)
-
-
-### 4) Save the groups so you can check them by eye
-
-setNames = np.empty(len(labels), dtype=object)
-setNames[trIdx] = "TR"
-setNames[vlIdx] = "VL"
-setNames[ttIdx] = "TT"
-
-with open(os.path.join(RESULTS_DIR, "duplicate_groups.csv"), "w", newline="") as f:
-  writer = csv.writer(f)
-  writer.writerow(["group", "set", "image"])
-  for i in np.argsort(groups, kind="stable"):
-    writer.writerow([groups[i], setNames[i], os.path.relpath(paths[i], dataDir)])
-
-# One row per group, biggest groups first, with images spread across the group.
-# Every image in a row should look like the same scan.
-sheet = Image.new("RGB", (IMAGES_PER_ROW * 125, GROUPS_TO_DRAW * 145), "white")
-draw = ImageDraw.Draw(sheet)
-for row, group in enumerate(np.argsort(-sizes)[:GROUPS_TO_DRAW]):
-  members = np.where(groups == group)[0]
-  spread = np.linspace(0, len(members) - 1, min(IMAGES_PER_ROW, len(members))).astype(int)
-  draw.text((5, row * 145 + 2), "group " + str(group) + ": " + str(len(members)) + " images", fill="black")
-  for column, member in enumerate(members[spread]):
-    image = Image.open(paths[member]).convert("RGB").resize((120, 120))
-    sheet.paste(image, (column * 125 + 2, row * 145 + 18))
-sheet.save(os.path.join(RESULTS_DIR, "duplicate_groups.png"))
-print("\nSaved duplicate_groups.csv and duplicate_groups.png in", RESULTS_DIR)
+if __name__ == "__main__":
+  main()

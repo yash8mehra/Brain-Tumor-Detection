@@ -1,296 +1,252 @@
+"""
+Trains and compares the models with repeated 5-fold cross-validation, where
+images that look like copies of the same scan always stay in the same fold.
+
+  python src/BrainTumorCNN.py --quick          a tiny run to check that it works
+  python src/BrainTumorCNN.py                  the real run
+  python src/BrainTumorCNN.py --split random   the leaky split, to measure the leak
+
+Every finished fold is saved in results/runs, so if you stop it, run the same
+command again and it picks up where it left off.
+"""
+import argparse
+import json
 import os
-os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+import platform
+import time
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 
-import tensorflow as tf
 import numpy as np
+import tensorflow as tf
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
-from scan_groups import RESULTS_DIR, SEED, compareImages, findImages, makeGroups, splitByGroup
+import models
+from metrics import MIN_RECALL, chooseCutoff, groupInterval, score
+from scan_groups import (FOLDS, RESULTS_DIR, THRESHOLD, compareImages, findImages, makeFolds,
+                         makeGroups, makeRandomFolds, splitFromFolds)
 
-# The image loader and the one-layer baseline are adapted from course starter code.
-# The grouped split, the deeper CNN, and the evaluation are my additions.
+PROJECT_DIR = os.path.dirname(RESULTS_DIR)
+MODELS_DIR = os.path.join(PROJECT_DIR, "models")
 
-# One seed for everything (split, starting weights, dropout, shuffling)
-tf.keras.utils.set_random_seed(SEED)
+MODEL_NAMES = {
+  "trivial": "Trivial (brightness + size)",
+  "baseline": "Baseline (1 conv)",
+  "deeper": "Deeper CNN (Flatten)",
+  "gap": "Deeper CNN (GAP)",
+  "pretrained": "MobileNetV2 (frozen)"}
 
 
-def readImageDirectory(basedir, classDict, imageSize=None, quiet=True):
+def loadImages(paths):
   """
-  Take a base directory and a dictionary of class values,
-  to into that directory and read all the images there to
-  build an image data set.  It is assumed that different
-  classes are in different subdirectories with that class
-  name.  Return the tensor with the images, as well as the 
-  label Y vector.  If a tuple (x,y) imageSize is given,
-  then enforce all the images are of a specific size.
+  Load every image at 224x224, plus a few simple facts about each original file
+  (size, brightness, contrast, border brightness) for the trivial model.
   """
-  # Initialize the X tensor and the Y vector raw structures
-  imagesX = []
-  imagesY = []
-
-  for classKey in classDict:
-    dirName = os.path.join(basedir, classKey)
-    for filename in sorted(os.listdir(dirName)):  # CHANGED: sorted so the order is the same on every computer
-        # Filename name is the base name + class name + image file name
-        fn = os.path.join(dirName, filename)
-
-        # If we want to, we can print the images file names as we read them
-        if not quiet:
-          print(fn)
-
-        # Load the image, then make sure it is scaled all all three color channels
-        rawImage = tf.keras.preprocessing.image.load_img(fn, target_size=imageSize )
-        image = tf.keras.preprocessing.image.img_to_array(rawImage)/255.0
-
-        # Grow the image tensor and the class vector by 1 entry
-        imagesX.append(image)
-        imagesY.append(classDict[classKey])
-
-  # Return these as a numpy tensor and a numpy vector (splitting happens later)
-  return np.array(imagesX, dtype="float32"), np.array(imagesY, dtype="float32")
+  images = np.empty((len(paths), 224, 224, 3), dtype="uint8")
+  facts = []
+  for i, path in enumerate(paths):
+    raw = tf.keras.utils.load_img(path)
+    images[i] = np.array(raw.resize((224, 224), 0))   # 0 = nearest, same as load_img
+    gray = images[i].mean(axis=2)
+    border = np.concatenate([gray[:8].ravel(), gray[-8:].ravel(), gray[:, :8].ravel(), gray[:, -8:].ravel()])
+    facts.append([raw.width, raw.height, raw.width / raw.height, gray.mean(), gray.std(), border.mean()])
+  return images, np.array(facts)
 
 
-### 1) Get the Brain Tumor Data
-
-# Find the images (this downloads them from Kaggle on the first run)
-#  From: https://www.kaggle.com/datasets/ahmedhamada0/brain-tumor-detection
-dataDir, paths, labels = findImages()
-
-# Grab all the data from that directory.  It comes back in the same order as paths.
-allX, allY = readImageDirectory(dataDir, {"yes":1, "no":0}, (224,224), True )
-assert np.array_equal(allY, labels)
-
-# Split into TR (training), VL (validation) and TT (holdout test), about 70/15/15.
-# The dataset has lots of copies of the same scan (brighter, flipped, etc), so all
-# the copies of a scan stay in one set.  Otherwise TT would be full of images the
-# model has basically already seen.  TT is only used once, at the very end.
-groups = makeGroups(compareImages(paths))
-trIdx, vlIdx, ttIdx = splitByGroup(labels, groups)
-
-# Setup the Y labels to be compatible with a "hot-ones" representation
-allY = tf.keras.utils.to_categorical(allY, num_classes=2)
-TR_X, TR_Y = allX[trIdx], allY[trIdx]
-VL_X, VL_Y = allX[vlIdx], allY[vlIdx]
-TT_X, TT_Y = allX[ttIdx], allY[ttIdx]
-del allX
-
-print("TR:", TR_X.shape, TR_Y.shape, "from", len(np.unique(groups[trIdx])), "different scans")
-print("VL:", VL_X.shape, VL_Y.shape, "from", len(np.unique(groups[vlIdx])), "different scans")
-print("TT:", TT_X.shape, TT_Y.shape, "from", len(np.unique(groups[ttIdx])), "different scans")
-
-
-### 2) Build the baseline model -- one conv layer
-
-# Start the model
-model = tf.keras.models.Sequential()
-
-# Add a convolutional layer that takes in tensors 224x224x3, and reads
-# it using 50 filters of size 3x3.  Make the activation function
-# a rectified linear unit.
-model.add( tf.keras.layers.Conv2D(50,\
-                                  (4, 4),\
-                                  activation="relu",\
-                                  input_shape=(224, 224, 3)) )
-
-# Add a layer that finds the maximum value in each 2x2 filter and reduces
-# the image using this pooling method to a smaller image.
-model.add( tf.keras.layers.MaxPooling2D((2, 2)) )
-
-# Maybe we've got the feature selection we need, so flatten the image
-# to a 1D vector.  After this, it's just straight-forward MLP.
-model.add( tf.keras.layers.Flatten() )
-
-# Make a middle layer of 20 nodes, each using rectified linear activation
-model.add( tf.keras.layers.Dense(20, activation="relu") )
-
-# Make the output size 2. Let's softmax the activation so
-# we get probabilities in the end.
-model.add( tf.keras.layers.Dense(2, activation="softmax") )
-
-# Let's see what the model looks like:
-print(model.summary())
-
-
-### 3) Train the baseline
-
-# Setup categorical crossentropy.  I can do this rather than the
-# sparse from-logits because I've reshaped the Y vectors to be hot-ones.
-lossFunction = tf.keras.losses.CategoricalCrossentropy()
-
-# Set the optimizer as a stochastic gradient descent method with
-# a larning rate of 0.01
-opt = tf.keras.optimizers.SGD(learning_rate=0.01)
-
-# Set the model for training
-#  * Use stochastic gradient descent for optimization
-#  * Compute loss using sparse categorical cross entropy
-#  * Report the performance during learning using accuracy
-model.compile( optimizer=opt, loss=lossFunction, metrics=['accuracy'])
-
-# Perform the induction
-trainingHistory = model.fit(TR_X, TR_Y, epochs=10)
-
-
-### 4) Build and train a deeper CNN, using VL to watch for overfitting
-
-# This is the baseline with more layers added so it can learn more complex
-# shapes: three convolution + pooling blocks, then dropout before the dense layers.
-# Things to tune with VL: number of filters, number of blocks, dropout rate,
-# learning rate, and how many epochs.
-model2 = tf.keras.models.Sequential()
-
-model2.add( tf.keras.layers.Conv2D(50, (4, 4), activation="relu", input_shape=(224, 224, 3)) )
-model2.add( tf.keras.layers.MaxPooling2D((2, 2)) )
-
-model2.add( tf.keras.layers.Conv2D(64, (3, 3), activation="relu") )
-model2.add( tf.keras.layers.MaxPooling2D((2, 2)) )
-
-model2.add( tf.keras.layers.Conv2D(128, (3, 3), activation="relu") )
-model2.add( tf.keras.layers.MaxPooling2D((2, 2)) )
-
-model2.add( tf.keras.layers.Flatten() )
-model2.add( tf.keras.layers.Dropout(0.5) )
-model2.add( tf.keras.layers.Dense(64, activation="relu") )
-model2.add( tf.keras.layers.Dense(2, activation="softmax") )
-
-print(model2.summary())
-
-# Adam learns a lot faster than plain SGD on this kind of problem
-model2.compile( optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
-                loss=tf.keras.losses.CategoricalCrossentropy(),
-                metrics=['accuracy'])
-
-# Stop once the validation loss quits improving, and keep the best weights seen
-earlyStop = tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
-
-trainingHistory2 = model2.fit(TR_X, TR_Y, epochs=30, batch_size=32,
-                              validation_data=(VL_X, VL_Y), callbacks=[earlyStop])
-
-
-### 5) Evaluate each class separately
-
-def getPredictions(theModel, X, Y):
+def trainOne(name, images, facts, features, labels, trIdx, vlIdx, epochs):
   """
-  Return the predicted classes and the actual classes (both as 0/1 vectors)
-  for a set of images X with hot-ones labels Y.
+  Train one model.  Returns the model, what it takes as input, and the history.
   """
-  pred   = np.argmax(theModel.predict(X, batch_size=32, verbose=0), axis=1)
-  actual = np.argmax(Y, axis=1)
-  return pred, actual
+  if name == "trivial":
+    model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+    model.fit(facts[trIdx], labels[trIdx])
+    return model, facts, {}
+
+  hotOnes = tf.keras.utils.to_categorical(labels, num_classes=2)
+  if name == "baseline":
+    # Same as the course version: a fixed 10 epochs.  VL is only watched.
+    model, data, epochs, callbacks = models.buildBaseline(), images, min(10, epochs), []
+  else:
+    # Stop once the validation loss quits improving, and keep the best weights seen
+    callbacks = [tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)]
+    if name == "pretrained":
+      model, data, epochs = models.buildPretrainedHead(), features, epochs * 4   # each epoch takes under a second
+    else:
+      model, data = models.buildDeeper(useGAP=(name == "gap")), images
+
+  history = model.fit(data[trIdx], hotOnes[trIdx], epochs=epochs, batch_size=32, verbose=0,
+                      validation_data=(data[vlIdx], hotOnes[vlIdx]), callbacks=callbacks)
+  return model, data, {key: [float(v) for v in values] for key, values in history.history.items()}
 
 
-def reportByClass(name, pred, actual, scans):
+def predictYes(model, data):
+  """The chance of "yes" for every row of data."""
+  if isinstance(model, tf.keras.Model):
+    return model.predict(data, batch_size=32, verbose=0)[:, 1]
+  return model.predict_proba(data)[:, 1]
+
+
+def runFold(name, seed, fold, folds, inputs, labels, groups, settings, runsDir, saveModel):
   """
-  Print the overall accuracy and the accuracy on the "yes" images and the
-  "no" images separately, to look for bias toward one class.  Some scans have a
-  lot more copies than others, so also print the accuracy where every scan
-  counts once, no matter how many copies it has.
+  Train and score one model on one fold, or load it if it's already done.
   """
-  print("\n=== " + name + " (" + str(len(actual)) + " images) ===")
-  print("Overall accuracy :", np.mean(pred == actual))
-  print("'yes' accuracy   :", np.mean(pred[actual == 1] == 1), "(" + str(int(np.sum(actual == 1))) + " images)")
-  print("'no'  accuracy   :", np.mean(pred[actual == 0] == 0), "(" + str(int(np.sum(actual == 0))) + " images)")
+  runFile = os.path.join(runsDir, name + "_seed" + str(seed) + "_fold" + str(fold))
+  if os.path.exists(runFile + ".json"):
+    with open(runFile + ".json", encoding="utf-8") as f:
+      saved = json.load(f)
+    if saved["settings"] == settings:
+      saved["prob"] = np.load(runFile + ".npy")
+      return saved
 
-  tp = int(np.sum((pred == 1) & (actual == 1)))
-  tn = int(np.sum((pred == 0) & (actual == 0)))
-  fp = int(np.sum((pred == 1) & (actual == 0)))
-  fn = int(np.sum((pred == 0) & (actual == 1)))
-  print("TP =", tp, " TN =", tn, " FP =", fp, " FN =", fn)
+  tf.keras.backend.clear_session()
+  tf.keras.utils.set_random_seed(seed * 100 + fold)
+  trIdx, vlIdx, ttIdx = splitFromFolds(folds, fold)
+  started = time.time()
+  model, data, history = trainOne(name, *inputs, labels, trIdx, vlIdx, settings["epochs"])
+  prob = predictYes(model, data)
 
-  # For each scan, find what fraction of its copies were right, then average those
-  scanScores = {1: [], 0: []}
-  for scan in np.unique(scans):
-    members = scans == scan
-    scanScores[int(actual[members][0])].append(np.mean(pred[members] == actual[members]))
-  print("Per scan, overall:", np.mean(scanScores[1] + scanScores[0]), "(" + str(len(np.unique(scans))) + " scans)")
-  print("Per scan, 'yes'  :", np.mean(scanScores[1]), "(" + str(len(scanScores[1])) + " scans)")
-  print("Per scan, 'no'   :", np.mean(scanScores[0]), "(" + str(len(scanScores[0])) + " scans)")
+  cutoff = chooseCutoff(prob[vlIdx], labels[vlIdx], groups[vlIdx])
+  run = {"model": name, "seed": seed, "fold": fold, "settings": settings, "cutoff": cutoff, "history": history}
+  for setName, idx in [("TR", trIdx), ("VL", vlIdx), ("TT", ttIdx)]:
+    run[setName] = score(prob[idx], labels[idx], groups[idx])
+  run["TT tuned"] = score(prob[ttIdx], labels[ttIdx], groups[ttIdx], cutoff)
+  run["seconds"] = round(time.time() - started, 1)
 
-  # Hand the numbers back too, so they can go in the results file
-  return {"images": len(actual), "tp": tp, "tn": tn, "fp": fp, "fn": fn,
-          "scans": len(np.unique(scans)),
-          "scanAll": np.mean(scanScores[1] + scanScores[0]),
-          "scanYes": np.mean(scanScores[1]),
-          "scanNo": np.mean(scanScores[0])}
+  if saveModel and isinstance(model, tf.keras.Model):
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    model.save(os.path.join(MODELS_DIR, name + ".keras"))
 
-
-# Model fitness: TR and VL together
-predTR, actTR = getPredictions(model2, TR_X, TR_Y)
-predVL, actVL = getPredictions(model2, VL_X, VL_Y)
-fitness = reportByClass("Deeper CNN: TR + VL (fitness)", np.concatenate([predTR, predVL]), np.concatenate([actTR, actVL]),
-                        np.concatenate([groups[trIdx], groups[vlIdx]]))
-
-# Performance on unseen images: TT only, for both models
-predBase, actBase = getPredictions(model, TT_X, TT_Y)
-baseTT = reportByClass("Baseline: TT (unseen holdout)", predBase, actBase, groups[ttIdx])
-
-predTT, actTT = getPredictions(model2, TT_X, TT_Y)
-deepTT = reportByClass("Deeper CNN: TT (unseen holdout)", predTT, actTT, groups[ttIdx])
-
-
-### 6) Save the results in a file that's easy to read
-
-def percent(value):
-  return "{:.2f}%".format(100 * value)
+  # The .json goes last, so a half-saved fold never looks finished
+  np.save(runFile + ".npy", prob.astype("float32"))
+  with open(runFile + ".json", "w", encoding="utf-8") as f:
+    json.dump(run, f, indent=1)
+  run["prob"] = prob
+  return run
 
 
 def makeTable(rows):
   """
-  Turn a list of rows (the first one is the header) into a markdown table, with
-  the columns lined up so it also reads fine as plain text.
+  Turn a list of rows (the first one is the header) into a markdown table.
   """
-  widths = []
-  for column in range(len(rows[0])):
-    widths.append(max(len(str(row[column])) for row in rows))
-
-  lines = []
-  for number, row in enumerate(rows):
-    cells = [str(cell).ljust(width) for cell, width in zip(row, widths)]
-    lines.append("| " + " | ".join(cells) + " |")
-    if number == 0:
-      lines.append("|" + "|".join("-" * (width + 2) for width in widths) + "|")
-  return lines
+  widths = [max(len(str(row[column])) for row in rows) for column in range(len(rows[0]))]
+  lines = ["| " + " | ".join(str(cell).ljust(width) for cell, width in zip(row, widths)) + " |" for row in rows]
+  lines.insert(1, "|" + "|".join("-" * (width + 2) for width in widths) + "|")
+  return lines + [""]
 
 
-def writeResults(fileName, splitRows, trainingLines, results):
+def spread(runs, setName, key):
+  """Mean and standard deviation over the folds, as text."""
+  values = [run[setName][key] for run in runs]
+  if "auc" in key.lower():
+    return "{:.3f} ± {:.3f}".format(np.mean(values), np.std(values))
+  return "{:.1f}% ± {:.1f}".format(100 * np.mean(values), 100 * np.std(values))
+
+
+def writeResults(fileName, allRuns, foldsBySeed, labels, groups, settings, command):
   """
-  Write the split, the training info, and the accuracy of each model.
-  results is a list of (model name, set name, numbers from reportByClass).
+  Write every table.  Nothing in this file is typed by hand.
   """
-  accuracy  = [["Model", "Set", "Images", "Overall", "Yes", "No"]]
-  perScan   = [["Model", "Set", "Scans", "Overall", "Yes", "No"]]
-  confusion = [["Model", "Set", "Tumors found (TP)", "Tumors missed (FN)", "Correct no (TN)", "False alarms (FP)"]]
-  for model, setName, r in results:
-    accuracy.append([model, setName, r["images"], percent((r["tp"] + r["tn"]) / r["images"]),
-                     percent(r["tp"] / (r["tp"] + r["fn"])), percent(r["tn"] / (r["tn"] + r["fp"]))])
-    perScan.append([model, setName, r["scans"], percent(r["scanAll"]), percent(r["scanYes"]), percent(r["scanNo"])])
-    confusion.append([model, setName, r["tp"], r["fn"], r["tn"], r["fp"]])
+  lines = ["# Model results (" + settings["split"] + " split)", "",
+           "Written by `" + command + "`. Don't edit this by hand, run the script again.", ""]
+  if settings["split"] == "random":
+    lines += ["**This split leaks on purpose.** It's only here to compare with [model_results.md](model_results.md).", ""]
+  lines += ["- " + str(len(labels)) + " images in " + str(len(np.unique(groups))) + " similarity groups (estimated scans)",
+            "- " + str(FOLDS) + "-fold cross-validation, seeds " + ", ".join(str(seed) for seed in foldsBySeed),
+            "- Each fold: 60% TR (training), 20% VL (validation), 20% TT (test)",
+            "- ± is the standard deviation over the folds. Folds share training data, so it's not a confidence interval.",
+            "- \"Per group\" means every similarity group counts once, no matter how many copies it has.", ""]
 
-  lines = ["# Model results", "", "Output of `src/BrainTumorCNN.py`. TR = training, VL = validation, TT = unseen test images.", ""]
-  lines += ["## Split", ""]
-  lines += makeTable([["Set", "Images", "Different scans", "Yes", "No"]] + splitRows) + [""]
-  lines += ["## Training", ""] + trainingLines + [""]
-  lines += ["## Accuracy per image", ""] + makeTable(accuracy) + [""]
-  lines += ["## Accuracy per scan", "", "Every scan counts once here, no matter how many copies it has.", ""]
-  lines += makeTable(perScan) + [""]
-  lines += ["## Right and wrong counts", ""] + makeTable(confusion)
+  main = [["Model", "Accuracy per group", "95% interval", "Yes per group", "No per group", "AUC per group"]]
+  image = [["Model", "Accuracy", "Recall (yes)", "Specificity (no)", "Precision", "F1", "AUC"]]
+  sets = [["Model", "TR", "VL", "TT"]]
+  tuned = [["Model", "Cutoffs picked", "Yes per group", "No per group", "Accuracy per group"]]
+  counts = [["Model", "Tumors found (TP)", "Tumors missed (FN)", "Correct no (TN)", "False alarms (FP)"]]
+  for name, runs in allRuns.items():
+    title = MODEL_NAMES[name]
+    # Every image is in TT once per seed, so average how often it was right
+    right = np.zeros(len(labels))
+    for run in runs:
+      test = foldsBySeed[run["seed"]] == run["fold"]
+      right[test] += (run["prob"][test] >= 0.5) == labels[test]
+    low, high = groupInterval(right / len(foldsBySeed), groups, labels)
 
+    main.append([title, spread(runs, "TT", "groupAccuracy"), "{:.1f}% to {:.1f}%".format(100 * low, 100 * high)]
+                + [spread(runs, "TT", key) for key in ["groupRecall", "groupSpecificity", "groupAuc"]])
+    image.append([title] + [spread(runs, "TT", key) for key in ["accuracy", "recall", "specificity", "precision", "f1", "auc"]])
+    sets.append([title] + [spread(runs, setName, "groupAccuracy") for setName in ["TR", "VL", "TT"]])
+    cutoffs = [run["cutoff"] for run in runs]
+    tuned.append([title, "{:.2f} to {:.2f}".format(min(cutoffs), max(cutoffs))]
+                 + [spread(runs, "TT tuned", key) for key in ["groupRecall", "groupSpecificity", "groupAccuracy"]])
+    counts.append([title] + [sum(run["TT"][key] for run in runs) for key in ["tp", "fn", "tn", "fp"]])
+
+  lines += ["## Test results per group (the main numbers)", ""] + makeTable(main)
+  lines += ["## Test results per image", "", "Copies count as separate images here, so these are less trustworthy.", ""] + makeTable(image)
+  lines += ["## Overfitting check", "", "Accuracy per group on each set.", ""] + makeTable(sets)
+  lines += ["## With a cutoff picked on VL", "",
+            "The highest cutoff that still finds " + str(int(100 * MIN_RECALL)) + "% of the VL tumor groups, instead of 0.5.", ""] + makeTable(tuned)
+  lines += ["## Right and wrong counts", "", "Images, added up over every fold and seed.", ""] + makeTable(counts)
+  lines += ["## Settings", ""] + ["- " + key + ": " + str(value) for key, value in settings.items()]
   with open(fileName, "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
 
 
-splitRows = []
-for name, idx in [("TR", trIdx), ("VL", vlIdx), ("TT", ttIdx)]:
-  splitRows.append([name, len(idx), len(np.unique(groups[idx])), int(np.sum(labels[idx] == 1)), int(np.sum(labels[idx] == 0))])
+def readArguments():
+  parser = argparse.ArgumentParser(description="Compare brain tumor classifiers with grouped cross-validation")
+  parser.add_argument("--split", choices=["grouped", "random"], default="grouped", help="random leaks on purpose")
+  parser.add_argument("--models", nargs="+", choices=list(MODEL_NAMES), default=list(MODEL_NAMES))
+  parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
+  parser.add_argument("--epochs", type=int, default=30, help="the most epochs a CNN can train for")
+  parser.add_argument("--threshold", type=float, default=THRESHOLD, help="similarity needed to group two images")
+  parser.add_argument("--quick", action="store_true", help="1 seed, 1 epoch, saved separately, numbers mean nothing")
+  args = parser.parse_args()
+  if args.quick:
+    args.seeds, args.epochs = args.seeds[:1], 1
+  return args
 
-valLoss = trainingHistory2.history["val_loss"]
-bestEpoch = int(np.argmin(valLoss))
-trainingLines = [
-  "- Baseline: " + str(len(trainingHistory.history["loss"])) + " epochs",
-  "- Deeper CNN: stopped after epoch " + str(len(valLoss)) + ", kept the weights from epoch " + str(bestEpoch + 1)
-  + " (validation loss " + "{:.3f}".format(valLoss[bestEpoch]) + ", validation accuracy "
-  + percent(trainingHistory2.history["val_accuracy"][bestEpoch]) + ")"]
 
-resultsFile = os.path.join(RESULTS_DIR, "model_results.md")
-writeResults(resultsFile, splitRows, trainingLines,
-             [("Baseline", "TT", baseTT), ("Deeper CNN", "TT", deepTT), ("Deeper CNN", "TR + VL", fitness)])
-print("\nSaved", resultsFile)
+def main():
+  args = readArguments()
+  settings = {"split": args.split, "epochs": args.epochs, "threshold": args.threshold,
+              "tensorflow": tf.__version__, "python": platform.python_version()}
+  tag = args.split + ("" if args.threshold == THRESHOLD else "_" + str(args.threshold))
+  runsDir = os.path.join(PROJECT_DIR if args.quick else RESULTS_DIR, "quick_runs" if args.quick else "runs", tag)
+  os.makedirs(runsDir, exist_ok=True)
+
+  print("Loading images and finding copies...")
+  dataDir, paths, labels = findImages()
+  groups = makeGroups(compareImages(paths), args.threshold)
+  images, facts = loadImages(paths)
+  features = None
+  if "pretrained" in args.models:
+    print("Running the images through MobileNetV2...")
+    features = models.pretrainedFeatures(images)
+
+  foldsBySeed, allRuns = {}, {name: [] for name in args.models}
+  for seed in args.seeds:
+    foldsBySeed[seed] = makeFolds(labels, groups, seed) if args.split == "grouped" else makeRandomFolds(labels, seed)
+
+  total, done = len(args.models) * len(args.seeds) * FOLDS, 0
+  for seed in args.seeds:
+    for fold in range(FOLDS):
+      for name in args.models:
+        # Keep one copy of each model (first seed, first fold) for the figures
+        saveModel = not args.quick and tag == "grouped" and seed == 42 and fold == 0
+        run = runFold(name, seed, fold, foldsBySeed[seed], (images, facts, features), labels, groups, settings, runsDir, saveModel)
+        allRuns[name].append(run)
+        done += 1
+        print("[{}/{}] seed {} fold {} {}: {:.1f}% per group ({:.0f}s)".format(
+          done, total, seed, fold, name, 100 * run["TT"]["groupAccuracy"], run["seconds"]), flush=True)
+
+  fileName = {"grouped": "model_results.md", "random": "leaky_results.md"}.get(tag, "model_results_" + tag + ".md")
+  if args.quick:
+    fileName = "quick_" + fileName
+  command = "python src/BrainTumorCNN.py --split " + args.split + " --models " + " ".join(args.models) \
+            + " --seeds " + " ".join(str(seed) for seed in args.seeds) + " --epochs " + str(args.epochs) \
+            + " --threshold " + str(args.threshold)
+  writeResults(os.path.join(RESULTS_DIR, fileName), allRuns, foldsBySeed, labels, groups, settings, command)
+  print("\nSaved", os.path.join(RESULTS_DIR, fileName))
+
+
+if __name__ == "__main__":
+  main()
