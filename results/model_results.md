@@ -13,7 +13,7 @@ Output of `src/BrainTumorCNN.py`. TR = training, VL = validation, TT = unseen te
 ## Training
 
 - Baseline: 10 epochs
-- Deeper CNN: up to 30 epochs, with early stopping on validation loss
+- Deeper CNN: stopped after epoch 8, kept the weights from epoch 3 (validation loss 0.242, validation accuracy 93.56%)
 
 ## Accuracy per image
 
