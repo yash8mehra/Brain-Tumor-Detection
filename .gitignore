@@ -2,3 +2,9 @@
 __pycache__/
 .venv/
 venv/
+
+# Made by the scripts, too big or not needed on GitHub
+models/
+results/runs/
+results/quick_*
+quick_runs/
