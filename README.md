@@ -6,17 +6,19 @@ A TensorFlow CNN that classifies brain MRI images as tumor ("yes") or no tumor (
 ```
 Brain-Tumor-Detection/
 ├── README.md
-├── requirements.txt          the packages you need
+├── requirements.txt                  the packages you need
 ├── report/
-│   └── CNN Report.pdf        my write-up (design, parameters, evaluation, results)
+│   └── CNN Report.pdf                my write-up (design, parameters, evaluation, results)
 ├── results/
-│   ├── model_results.md      the output of BrainTumorCNN.py in tables
-│   ├── duplicate_groups.csv  every image, its group, and which set it's in
-│   └── duplicate_groups.png  the 12 biggest groups of copies
+│   ├── first_run_results.md          my first run, with the data leakage (only for comparison)
+│   ├── model_results.md              the output of BrainTumorCNN.py in tables
+│   ├── duplicate_groups.csv          every image, its group, and which set it's in
+│   └── duplicate_groups.png          the 12 biggest groups of copies
 └── src/
-    ├── BrainTumorCNN.py      the code (baseline model, deeper CNN, and evaluation)
-    ├── check_duplicates.py   checks for copies of the same scan across the TR / VL / TT split
-    └── scan_groups.py        finds the copies and makes the split (the other two use it)
+    ├── BrainTumorCNN.py              the code (baseline model, deeper CNN, and evaluation)
+    ├── first_run_random_split.py     my first version, with the data leakage (only for comparison)
+    ├── check_duplicates.py           checks for copies of the same scan across the TR / VL / TT split
+    └── scan_groups.py                finds the copies and makes the split (the other two use it)
 ```
 
 ## Data
@@ -28,7 +30,7 @@ pip install -r requirements.txt
 python src/check_duplicates.py
 python src/BrainTumorCNN.py
 ```
-Everything they make gets saved in the results folder.
+Everything they make gets saved in the results folder. If you want to see the leaky version for yourself, run `python src/first_run_random_split.py` (it only prints its results).
 
 ## What the code does
 1. Loads all 3,000 images (1,500 per class) at 224x224, scaled to 0-1.
@@ -39,24 +41,37 @@ Everything they make gets saved in the results folder.
 6. Saves all of that in results/model_results.md.
 
 ## Results
-| Model | Set | Overall | yes | no | Per scan |
-|---|---|---|---|---|---|
-| Deeper CNN | TR + VL (2,550 images) | 97.69% | 98.67% | 96.71% | 90.24% |
-| Baseline | TT (450 images) | 80.89% | 87.11% | 74.67% | 74.87% |
-| Deeper CNN | TT (450 images) | **84.22%** | 91.56% | 76.89% | 77.85% |
+I trained everything twice. The first run had data leakage, and the second run fixed it. I kept both to show how much of a difference it makes.
 
-"Per scan" counts every scan once, since some scans have a lot more copies than others. The full tables are in [model_results.md](results/model_results.md).
+| Deeper CNN on TT (450 images) | First run (random split) | Second run (grouped split) |
+|---|---|---|
+| Test images with a copy in TR or VL | about 96%* | 0% |
+| Overall accuracy | 97.56% | **84.22%** |
+| "Yes" accuracy | 97.33% | 91.56% |
+| "No" accuracy | 97.78% | 76.89% |
+| Tumors missed (of 225) | 6 | 19 |
+| False alarms (of 225) | 5 | 52 |
+| Accuracy on TR + VL | 99.76% | 97.69% |
+| Baseline accuracy | 95.9%** | 80.89% |
 
-### Why it's not 97.56% anymore
-My first run used a plain random split and got 97.56% on TT (97.33% yes, 97.78% no) and 99.76% on TR + VL. Then I checked the dataset for copies:
-- The 3,000 images come from only about 359 different scans. Most copies are just flipped, brightened, darkened, or sharpened.
-- With a random split like my first one, about 96% of the test images had a copy in TR or VL.
+**84.22% is the number I trust.** The models and settings are the same in both runs, so the split is the main difference.
+
+\* Measured on a random split made the same way, since the exact first split wasn't saved.
+\*\* On its own 33% test split. In the second run, the baseline uses the same TT as the deeper CNN.
+
+Full tables: [first run](results/first_run_results.md) and [second run](results/model_results.md).
+
+### What went wrong in the first run
+The 3,000 images come from only about 359 different scans. Most copies are just flipped, brightened, darkened, or sharpened. A random split puts copies of the same scan in different sets, so the model had basically already seen most of the test set.
 
 Each row here is one group of copies (the full list is in [duplicate_groups.csv](results/duplicate_groups.csv)):
 
 ![The 12 biggest groups of copies, one group per row](results/duplicate_groups.png)
 
-So the model had basically already seen most of the test set. After keeping all the copies of a scan in one set, the accuracy dropped to 84.22%, which is the number I trust.
+Nothing looked wrong at the time. Validation accuracy was 98.7%, but the validation set had the same copies in it.
+
+### How I fixed it
+I compared every pair of images (including flipped and rotated versions), grouped the copies, and kept each group in one set. Some scans have a lot more copies than others, so I also check the accuracy where every scan counts once. That's 77.85% for the deeper CNN and 74.87% for the baseline.
 
 ### Limitations
 - TT only has 82 different scans, so the 3 point gap between the two models is just two or three scans.
