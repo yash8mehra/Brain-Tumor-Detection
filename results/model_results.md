@@ -7,16 +7,17 @@ Written by `python src/BrainTumorCNN.py --split grouped --models trivial baselin
 - Each fold: 60% TR (training), 20% VL (validation), 20% TT (test)
 - ± is the standard deviation over the folds. Folds share training data, so it's not a confidence interval.
 - "Per group" means every similarity group counts once, no matter how many copies it has.
+- "Accuracy per group" puts the test predictions from every fold together first. The columns with ± are averages over the folds.
 
 ## Test results per group (the main numbers)
 
-| Model                       | Accuracy per group | 95% interval   | Yes per group | No per group | AUC per group |
-|-----------------------------|--------------------|----------------|---------------|--------------|---------------|
-| Trivial (brightness + size) | 66.7% ± 2.6        | 62.2% to 71.4% | 70.5% ± 3.1   | 60.9% ± 5.6  | 0.692 ± 0.023 |
-| Baseline (1 conv)           | 69.3% ± 7.8        | 64.7% to 73.6% | 72.5% ± 14.8  | 64.3% ± 8.2  | 0.753 ± 0.072 |
-| Deeper CNN (Flatten)        | 72.2% ± 1.8        | 67.8% to 76.7% | 76.5% ± 7.6   | 65.5% ± 11.4 | 0.797 ± 0.055 |
-| Deeper CNN (GAP)            | 70.7% ± 3.2        | 66.3% to 75.1% | 74.9% ± 5.3   | 64.1% ± 10.7 | 0.761 ± 0.036 |
-| MobileNetV2 (frozen)        | 85.1% ± 3.3        | 81.8% to 88.5% | 85.7% ± 3.5   | 84.3% ± 7.1  | 0.934 ± 0.019 |
+| Model                       | Accuracy per group | 95% interval   | Average over folds | Yes per group | No per group | AUC per group |
+|-----------------------------|--------------------|----------------|--------------------|---------------|--------------|---------------|
+| Trivial (brightness + size) | 66.7%              | 62.2% to 71.4% | 66.7% ± 2.6        | 70.5% ± 3.1   | 60.9% ± 5.6  | 0.692 ± 0.023 |
+| Baseline (1 conv)           | 69.3%              | 64.7% to 73.6% | 69.3% ± 7.8        | 72.5% ± 14.8  | 64.3% ± 8.2  | 0.753 ± 0.072 |
+| Deeper CNN (Flatten)        | 72.2%              | 67.8% to 76.7% | 72.2% ± 1.8        | 76.5% ± 7.6   | 65.5% ± 11.4 | 0.797 ± 0.055 |
+| Deeper CNN (GAP)            | 70.7%              | 66.3% to 75.1% | 70.7% ± 3.2        | 74.9% ± 5.3   | 64.1% ± 10.7 | 0.761 ± 0.036 |
+| MobileNetV2 (frozen)        | 85.1%              | 81.8% to 88.5% | 85.1% ± 3.3        | 85.7% ± 3.5   | 84.3% ± 7.1  | 0.934 ± 0.019 |
 
 ## Test results per image
 

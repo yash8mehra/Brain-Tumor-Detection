@@ -23,7 +23,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 import models
-from metrics import MIN_RECALL, chooseCutoff, groupInterval, score
+from metrics import MIN_RECALL, chooseCutoff, groupInterval, groupMeans, score
 from scan_groups import (FOLDS, RESULTS_DIR, THRESHOLD, compareImages, findImages, makeFolds,
                          makeGroups, makeRandomFolds, splitFromFolds)
 
@@ -150,14 +150,17 @@ def writeResults(fileName, allRuns, foldsBySeed, labels, groups, settings, comma
   lines = ["# Model results (" + settings["split"] + " split)", "",
            "Written by `" + command + "`. Don't edit this by hand, run the script again.", ""]
   if settings["split"] == "random":
-    lines += ["**This split leaks on purpose.** It's only here to compare with [model_results.md](model_results.md).", ""]
+    lines += ["**This split leaks on purpose.** It's only here to compare with [model_results.md](model_results.md).", "",
+              "Copies of one scan land in different folds here, so anything averaged over the folds counts a big group up to "
+              + str(FOLDS) + " times. Only compare the two splits with \"Accuracy per group\" and its interval, or with the per image table.", ""]
   lines += ["- " + str(len(labels)) + " images in " + str(len(np.unique(groups))) + " similarity groups (estimated scans)",
             "- " + str(FOLDS) + "-fold cross-validation, seeds " + ", ".join(str(seed) for seed in foldsBySeed),
             "- Each fold: 60% TR (training), 20% VL (validation), 20% TT (test)",
             "- ± is the standard deviation over the folds. Folds share training data, so it's not a confidence interval.",
-            "- \"Per group\" means every similarity group counts once, no matter how many copies it has.", ""]
+            "- \"Per group\" means every similarity group counts once, no matter how many copies it has.",
+            "- \"Accuracy per group\" puts the test predictions from every fold together first. The columns with ± are averages over the folds.", ""]
 
-  main = [["Model", "Accuracy per group", "95% interval", "Yes per group", "No per group", "AUC per group"]]
+  main = [["Model", "Accuracy per group", "95% interval", "Average over folds", "Yes per group", "No per group", "AUC per group"]]
   image = [["Model", "Accuracy", "Recall (yes)", "Specificity (no)", "Precision", "F1", "AUC"]]
   sets = [["Model", "TR", "VL", "TT"]]
   tuned = [["Model", "Cutoffs picked", "Yes per group", "No per group", "Accuracy per group"]]
@@ -169,10 +172,11 @@ def writeResults(fileName, allRuns, foldsBySeed, labels, groups, settings, comma
     for run in runs:
       test = foldsBySeed[run["seed"]] == run["fold"]
       right[test] += (run["prob"][test] >= 0.5) == labels[test]
-    low, high = groupInterval(right / len(foldsBySeed), groups, labels)
+    right = right / len(foldsBySeed)
+    low, high = groupInterval(right, groups, labels)
 
-    main.append([title, spread(runs, "TT", "groupAccuracy"), "{:.1f}% to {:.1f}%".format(100 * low, 100 * high)]
-                + [spread(runs, "TT", key) for key in ["groupRecall", "groupSpecificity", "groupAuc"]])
+    main.append([title, "{:.1f}%".format(100 * np.mean(groupMeans(right, groups))), "{:.1f}% to {:.1f}%".format(100 * low, 100 * high)]
+                + [spread(runs, "TT", key) for key in ["groupAccuracy", "groupRecall", "groupSpecificity", "groupAuc"]])
     image.append([title] + [spread(runs, "TT", key) for key in ["accuracy", "recall", "specificity", "precision", "f1", "auc"]])
     sets.append([title] + [spread(runs, setName, "groupAccuracy") for setName in ["TR", "VL", "TT"]])
     cutoffs = [run["cutoff"] for run in runs]
