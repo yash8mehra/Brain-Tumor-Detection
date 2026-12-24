@@ -2,7 +2,7 @@
 Helps find images that don't look like MRI (a thick, solid white skull with little
 brain detail is probably a CT scan).
 
-  python src/check_non_mri.py           draw one image from every group in group_sheet.png
+  python src/check_non_mri.py           draw one image from every group in group_sheet.jpg
   python src/check_non_mri.py --score   accuracy with and without the groups in non_mri.csv
 
 Fill in results/non_mri.csv by hand after looking at the sheet.  The second command
@@ -35,8 +35,8 @@ def drawSheet():
     x, y = place % COLUMNS * (SIZE + 6), place // COLUMNS * (SIZE + 20)
     draw.text((x + 3, y + 3), str(group) + (" yes" if labels[i] else " no"), fill="black")
     sheet.paste(Image.open(paths[i]).convert("RGB").resize((SIZE, SIZE)), (x + 3, y + 17))
-  sheet.save(os.path.join(RESULTS_DIR, "group_sheet.png"))
-  print("Saved group_sheet.png with", len(unique), "groups")
+  sheet.save(os.path.join(RESULTS_DIR, "group_sheet.jpg"), quality=85)
+  print("Saved group_sheet.jpg with", len(unique), "groups")
   if not os.path.exists(CSV_FILE):
     with open(CSV_FILE, "w", newline="") as f:
       csv.writer(f).writerow(["group", "reason"])

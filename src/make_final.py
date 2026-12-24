@@ -1,8 +1,8 @@
 """
 Picks the final model and saves it for the demo and the outside test.  It takes
 the MobileNetV2 (frozen or fine-tuned) with the higher average VL AUC per group.
-TT is never used to choose, so the TT score stays an honest one.  Run
-BrainTumorCNN.py first.
+TT is never used to choose, so the TT score stays an honest one.  Also compares the
+two on TT and writes final_model.md.  Run BrainTumorCNN.py first.
 
   python src/make_final.py
 """
@@ -14,9 +14,11 @@ import numpy as np
 import tensorflow as tf
 
 import models
-from BrainTumorCNN import MODEL_NAMES, MODELS_DIR
+from BrainTumorCNN import MODEL_NAMES, MODELS_DIR, makeTable
+from compare_splits import differenceInterval, loadGroups
 from make_figures import loadRuns
-from scan_groups import SEED
+from metrics import groupMeans
+from scan_groups import RESULTS_DIR, SEED, makeFolds
 
 FINAL_MODEL = os.path.join(MODELS_DIR, "final.keras")
 FINAL_FACTS = os.path.join(MODELS_DIR, "final.json")
@@ -30,6 +32,38 @@ def loadFinal():
     return tf.keras.models.load_model(FINAL_MODEL, compile=False), json.load(f)
 
 
+def testAccuracy(runs, labels, groups, tuned):
+  """How often each group was right while it was in TT, averaged over the seeds."""
+  right, seeds = np.zeros(len(labels)), {run["seed"] for run in runs}
+  for run in runs:
+    test = makeFolds(labels, groups, run["seed"]) == run["fold"]
+    right[test] += (run["prob"][test] >= (run["cutoff"] if tuned else 0.5)) == labels[test]
+  return groupMeans(right / len(seeds), groups)
+
+
+def writeComparison(runs, auc, winner):
+  labels, groups = loadGroups()
+  yes = groupMeans(labels, groups) >= 0.5
+  table = [["Cutoff", "Scans", "Frozen", "Fine-tuned", "Difference", "95% interval"]]
+  for title, tuned in [("0.5", False), ("Tuned on VL", True)]:
+    frozen, fine = [testAccuracy(runs[name], labels, groups, tuned) for name in ["pretrained", "finetuned"]]
+    for scans, chosen in [("All", yes | ~yes), ("Tumor", yes), ("Healthy", ~yes)]:
+      change = (fine - frozen)[chosen]
+      low, high = differenceInterval(change, yes[chosen]) if scans == "All" else differenceInterval(change, np.ones(len(change), dtype=bool))
+      table.append([title, scans, "{:.1%}".format(frozen[chosen].mean()), "{:.1%}".format(fine[chosen].mean()),
+                    "{:+.1f}".format(100 * change.mean()), "{:+.1f} to {:+.1f}".format(100 * low, 100 * high)])
+  lines = ["# The final model", "", "Written by `python src/make_final.py`.", "",
+           "- Picked: **" + MODEL_NAMES[winner] + "**, because its average VL AUC per group is higher ("
+           + " vs ".join("{:.4f} {}".format(auc[name], MODEL_NAMES[name]) for name in auc) + ")",
+           "- TT was not used to pick it", "- " + str(len(runs[winner])) + " folds, seeds "
+           + ", ".join(str(seed) for seed in sorted({run["seed"] for run in runs[winner]})), "",
+           "## Frozen vs fine-tuned on TT", "", "Accuracy per scan. The difference is fine-tuned minus frozen, in points. "
+           "If the interval includes zero, the difference isn't clear.", ""] + makeTable(table)
+  with open(os.path.join(RESULTS_DIR, "final_model.md"), "w", encoding="utf-8") as f:
+    f.write("\n".join(lines))
+  print("Saved final_model.md")
+
+
 def main():
   runs = {name: loadRuns(name) for name in ["pretrained", "finetuned"]}
   done = {name: sorted((run["seed"], run["fold"]) for run in runs[name]) for name in runs}
@@ -40,6 +74,7 @@ def main():
   for name in runs:
     print("{}: {:.4f} average VL AUC per group over {} folds".format(MODEL_NAMES[name], auc[name], len(runs[name])))
   winner = "finetuned" if auc["finetuned"] > auc["pretrained"] else "pretrained"
+  writeComparison(runs, auc, winner)
 
   saved = os.path.join(MODELS_DIR, winner + ".keras")
   if not os.path.exists(saved):

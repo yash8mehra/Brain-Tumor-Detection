@@ -20,8 +20,8 @@ from PIL import Image
 from BrainTumorCNN import MODEL_NAMES, PROJECT_DIR, loadImages, makeTable, predictYes
 from make_final import loadFinal
 from metrics import groupMeans
-from models import finetunedHeat
 from scan_groups import RESULTS_DIR, compareImages, findImages
+from tumor_heat import measureTumorHeat
 
 MATCH = 0.90   # looser than the 0.95 used for the groups, to be safe
 
@@ -66,17 +66,10 @@ def main():
   images, _ = loadImages([path for path, kept in zip(paths, keep) if kept])
   masks, patients = masks[keep], patients[keep]
 
-  found = predictYes(model, images) >= facts["cutoff"]
+  prob = predictYes(model, images)
+  found, foundHalf = prob >= facts["cutoff"], prob >= 0.5
   # Where the heat lands, only for the tumors it found
-  inside, area, hottest, used = [], [], [], []
-  for i in np.where(found)[0]:
-    heat = finetunedHeat(model, images[i:i + 1])[0]
-    if heat.sum() == 0 or not masks[i].any():
-      continue
-    inside.append(heat[masks[i]].sum() / heat.sum())
-    area.append(masks[i].mean())
-    hottest.append(masks[i][np.unravel_index(np.argmax(heat), heat.shape)])
-    used.append(patients[i])
+  heatRows, used = measureTumorHeat(model, images[found], masks[found], patients[found])
 
   lines = ["# Outside test (figshare)", "", "Written by `python src/external_test.py`.", "",
            "- Model: " + MODEL_NAMES[facts["model"]] + ", cutoff " + str(facts["cutoff"]) + " (picked on Br35H validation data)",
@@ -85,15 +78,12 @@ def main():
            "- Every slice has a tumor, so this can't measure false alarms",
            "- The slices are a mix of axial, coronal and sagittal views", ""]
   table = [["", "Average over slices", "Average over patients"],
-           ["Tumors found (recall)", "{:.1%}".format(found.mean()), "{:.1%}".format(groupMeans(found, patients).mean())]]
-  if used:
-    for title, values in [("Heat inside the tumor", inside), ("Size of the tumor (share of the image)", area),
-                          ("Hottest spot is inside the tumor", hottest)]:
-      values = np.array(values, dtype=float)
-      table.append([title, "{:.1%}".format(values.mean()), "{:.1%}".format(groupMeans(values, np.array(used)).mean())])
+           ["Tumors found at the tuned cutoff", "{:.1%}".format(found.mean()), "{:.1%}".format(groupMeans(found, patients).mean())],
+           ["Tumors found at 0.5", "{:.1%}".format(foundHalf.mean()), "{:.1%}".format(groupMeans(foundHalf, patients).mean())]]
+  table += heatRows
   table.append(["Number of slices / patients", len(images), len(np.unique(patients))])
   lines += makeTable(table)
-  lines += ["The heat rows only use the " + str(len(used)) + " slices where it found the tumor and the heat map wasn't blank. If the heat "
+  lines += ["The heat rows only use the " + str(used) + " slices where it found the tumor and the heat map wasn't blank. If the heat "
             "were spread out evenly, \"heat inside the tumor\" would match the size of the tumor."]
   with open(os.path.join(RESULTS_DIR, "external_test.md"), "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
