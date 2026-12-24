@@ -1,10 +1,15 @@
 # Python
 __pycache__/
+.pytest_cache/
 .venv/
 venv/
 
 # Made by the scripts, too big or not needed on GitHub
-models/
-results/runs/
+models/*
+!models/final.keras
+!models/final.json
 results/quick_*
 quick_runs/
+
+# Downloaded data
+data/
