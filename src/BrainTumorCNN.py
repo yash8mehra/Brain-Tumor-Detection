@@ -35,7 +35,8 @@ MODEL_NAMES = {
   "baseline": "Baseline (1 conv)",
   "deeper": "Deeper CNN (Flatten)",
   "gap": "Deeper CNN (GAP)",
-  "pretrained": "MobileNetV2 (frozen)"}
+  "pretrained": "MobileNetV2 (frozen)",
+  "finetuned": "MobileNetV2 (fine-tuned)"}
 
 
 def loadImages(paths):
@@ -64,6 +65,13 @@ def trainOne(name, images, facts, features, labels, trIdx, vlIdx, epochs):
     return model, facts, {}
 
   hotOnes = tf.keras.utils.to_categorical(labels, num_classes=2)
+  if name == "finetuned":
+    head, _, _ = trainOne("pretrained", images, facts, features, labels, trIdx, vlIdx, epochs)
+    stop = tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
+    model = models.buildFinetuned(head)
+    history = model.fit(images[trIdx], hotOnes[trIdx], epochs=min(20, epochs), batch_size=32, verbose=0,
+                        validation_data=(images[vlIdx], hotOnes[vlIdx]), callbacks=[stop])
+    return model, images, {key: [float(v) for v in values] for key, values in history.history.items()}
   if name == "baseline":
     # Same as the course version: a fixed 10 epochs.  VL is only watched.
     model, data, epochs, callbacks = models.buildBaseline(), images, min(10, epochs), []
@@ -160,11 +168,13 @@ def writeResults(fileName, allRuns, foldsBySeed, labels, groups, settings, comma
             "- \"Per group\" means every similarity group counts once, no matter how many copies it has.",
             "- \"Accuracy per group\" puts the test predictions from every fold together first. The columns with ± are averages over the folds.", ""]
 
-  main = [["Model", "Accuracy per group", "95% interval", "Average over folds", "Yes per group", "No per group", "AUC per group"]]
+  main = [["Model", "Accuracy per group", "95% interval", "Balanced accuracy", "Average over folds", "Yes per group", "No per group", "AUC per group"]]
   image = [["Model", "Accuracy", "Recall (yes)", "Specificity (no)", "Precision", "F1", "AUC"]]
   sets = [["Model", "TR", "VL", "TT"]]
   tuned = [["Model", "Cutoffs picked", "Yes per group", "No per group", "Accuracy per group"]]
   counts = [["Model", "Tumors found (TP)", "Tumors missed (FN)", "Correct no (TN)", "False alarms (FP)"]]
+  share = np.mean(groupMeans(labels, groups) >= 0.5)
+  main.append(["Always say yes", "{:.1f}%".format(100 * share), "-", "50.0%", "-", "100.0%", "0.0%", "0.500"])
   for name, runs in allRuns.items():
     title = MODEL_NAMES[name]
     # Every image is in TT once per seed, so average how often it was right
@@ -175,7 +185,10 @@ def writeResults(fileName, allRuns, foldsBySeed, labels, groups, settings, comma
     right = right / len(foldsBySeed)
     low, high = groupInterval(right, groups, labels)
 
-    main.append([title, "{:.1f}%".format(100 * np.mean(groupMeans(right, groups))), "{:.1f}% to {:.1f}%".format(100 * low, 100 * high)]
+    perGroup, isYes = groupMeans(right, groups), groupMeans(labels, groups) >= 0.5
+    balanced = (perGroup[isYes].mean() + perGroup[~isYes].mean()) / 2
+    main.append([title, "{:.1f}%".format(100 * perGroup.mean()), "{:.1f}% to {:.1f}%".format(100 * low, 100 * high),
+                 "{:.1f}%".format(100 * balanced)]
                 + [spread(runs, "TT", key) for key in ["groupAccuracy", "groupRecall", "groupSpecificity", "groupAuc"]])
     image.append([title] + [spread(runs, "TT", key) for key in ["accuracy", "recall", "specificity", "precision", "f1", "auc"]])
     sets.append([title] + [spread(runs, setName, "groupAccuracy") for setName in ["TR", "VL", "TT"]])
@@ -222,7 +235,7 @@ def main():
   groups = makeGroups(compareImages(paths), args.threshold)
   images, facts = loadImages(paths)
   features = None
-  if "pretrained" in args.models:
+  if "pretrained" in args.models or "finetuned" in args.models:
     print("Running the images through MobileNetV2...")
     features = models.pretrainedFeatures(images)
 

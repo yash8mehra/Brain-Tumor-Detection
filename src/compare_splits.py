@@ -17,7 +17,7 @@ from metrics import groupInterval, groupMeans
 from scan_groups import FOLDS, RESULTS_DIR, SEED, makeFolds, makeRandomFolds
 
 MODELS = {"trivial": "Trivial", "baseline": "Baseline\n(1 conv)", "deeper": "Deeper CNN\n(Flatten)",
-          "gap": "Deeper CNN\n(GAP)", "pretrained": "MobileNetV2\n(frozen)"}
+          "gap": "Deeper CNN\n(GAP)", "pretrained": "MobileNetV2\n(frozen)", "finetuned": "MobileNetV2\n(fine-tuned)"}
 SPLITS = {"grouped": ("Grouped split", "#2a6fbb"), "random": ("Random split (leaks)", "#d9632a")}
 
 
