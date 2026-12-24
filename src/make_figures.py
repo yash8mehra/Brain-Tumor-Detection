@@ -20,6 +20,7 @@ from scipy import ndimage
 
 from BrainTumorCNN import MODEL_NAMES, MODELS_DIR, loadImages, makeTable
 from metrics import groupMeans
+from models import finetunedHeat
 from scan_groups import RESULTS_DIR, SEED, compareImages, findImages, makeFolds, makeGroups
 
 EDGE = 10   # pixels on each side of the head outline that count as the edge
@@ -107,7 +108,7 @@ def onePerGroup(candidates, groups, count):
   return chosen
 
 
-def drawExamples(run, model, images, labels, groups, folds, paths, name):
+def drawExamples(run, model, heatMaps, images, labels, groups, folds, paths, name):
   """
   Six images of each kind from one test fold, most confident first: the scan on
   top and its heat map under it.  Also lists every wrong group in mistakes.md.
@@ -127,7 +128,7 @@ def drawExamples(run, model, images, labels, groups, folds, paths, name):
       axes[2 * row, column].imshow(images[i])
       axes[2 * row, column].set_title("{}\ngroup {}, P(yes) {:.2f}".format(title, groups[i], prob[i]), fontsize=8)
       axes[2 * row + 1, column].imshow(images[i])
-      axes[2 * row + 1, column].imshow(gradCams(model, images[i:i + 1])[0], cmap="jet", alpha=0.4)
+      axes[2 * row + 1, column].imshow(heatMaps(model, images[i:i + 1])[0], cmap="jet", alpha=0.4)
     if actual != guess:
       lines += ["## " + title + ": " + str(len(found)) + " images from " + str(len(np.unique(groups[found]))) + " groups", "",
                 "| Group | Wrong images | Images in the group | Example |", "|---|---|---|---|"]
@@ -238,10 +239,14 @@ def measureHeat(run, model, images, labels, groups, folds, name):
 
 def main():
   parser = argparse.ArgumentParser(description="Draw figures from the saved runs")
-  parser.add_argument("--model", choices=["deeper", "gap"], default="gap")
+  parser.add_argument("--model", choices=["deeper", "gap", "pretrained", "finetuned"], default="gap",
+                      help="pretrained and finetuned need make_final.py first")
   parser.add_argument("--heat-only", action="store_true", help="only make heat_zones.png and heat_zones.md")
   args = parser.parse_args()
   name = args.model
+  isMobileNet = name in ["pretrained", "finetuned"]
+  if isMobileNet and args.heat_only:
+    parser.error("the MobileNetV2 heat map is only 7x7, too coarse to measure the edge of the head")
 
   runs = loadRuns(name)
   if not args.heat_only:
@@ -252,13 +257,20 @@ def main():
   dataDir, paths, labels = findImages()
   groups = makeGroups(compareImages(paths))
   images, _ = loadImages(paths)
-  model = tf.keras.models.load_model(os.path.join(MODELS_DIR, name + ".keras"))
+  if isMobileNet:
+    from make_final import loadFinal   # make_final.py imports this file, so it can't be at the top
+    model, facts = loadFinal()
+    if facts["model"] != name:
+      raise SystemExit("The final model is " + facts["model"] + ", so use --model " + facts["model"] + ".")
+  else:
+    model = tf.keras.models.load_model(os.path.join(MODELS_DIR, name + ".keras"))
   # The saved model is from seed 42, fold 0, so use that fold's test images
   run = [run for run in runs if run["seed"] == SEED and run["fold"] == 0][0]
   folds = makeFolds(labels, groups, SEED)
   if not args.heat_only:
-    drawExamples(run, model, images, labels, groups, folds, paths, name)
-  measureHeat(run, model, images, labels, groups, folds, name)
+    drawExamples(run, model, finetunedHeat if isMobileNet else gradCams, images, labels, groups, folds, paths, name)
+  if not isMobileNet:
+    measureHeat(run, model, images, labels, groups, folds, name)
 
 
 if __name__ == "__main__":
