@@ -1,0 +1,10 @@
+{
+ "model": "finetuned",
+ "cutoff": 0.09,
+ "seed": 42,
+ "fold": 0,
+ "validationAuc": {
+  "pretrained": 0.939665760595993,
+  "finetuned": 0.9409455854223296
+ }
+}
